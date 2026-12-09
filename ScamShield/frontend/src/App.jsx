@@ -1,7 +1,7 @@
 
 import { useState, useEffect } from "react";
 import "./App.css";
-
+const API_URL = import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
 function App() {
   const [listing, setListing] = useState("");
   const [result, setResult] = useState(null);
@@ -21,7 +21,7 @@ function App() {
     setHistoryLoading(true);
 
     try {
-      const response = await fetch("http://127.0.0.1:8000/history");
+      const response = await fetch(`${API_URL}/history`);
 
       if (!response.ok) {
         throw new Error("Could not load analysis history.");
@@ -53,7 +53,7 @@ function App() {
     setShowHistory(false);
 
     try {
-      const response = await fetch("http://127.0.0.1:8000/analyze", {
+      const response = await fetch(`${API_URL}/analyze`, { 
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -300,7 +300,7 @@ function App() {
               </button>
 
               <p className="disclaimer">
-                Analysis powered by a locally hosted Qwen AI model.
+                Analysis powered by Google's Gemini AI model.
               </p>
 
               {error && (
