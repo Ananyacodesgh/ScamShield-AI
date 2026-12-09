@@ -14,3 +14,9 @@ frontend/dist/
 
 # Vercel
 .vercel/
+node_modules/
+frontend/node_modules/
+backend/venv/
+backend/.env
+frontend/dist/
+.vercel/
