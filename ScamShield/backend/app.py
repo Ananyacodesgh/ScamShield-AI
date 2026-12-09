@@ -1,6 +1,7 @@
 
 import os
 import json
+import secrets
 
 from dotenv import load_dotenv
 from google import genai
@@ -9,7 +10,7 @@ from google.genai import types
 from database import engine, Base, SessionLocal
 from models import Analysis
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Header
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
@@ -247,3 +248,85 @@ Use an empty findings array if no warning signs are identified.
             status_code=502,
             detail="AI analysis failed. Check the backend logs and try again."
         )
+
+HISTORY_DELETE_TOKEN = os.getenv("HISTORY_DELETE_TOKEN")
+
+
+def verify_delete_token(token: str):
+    if not HISTORY_DELETE_TOKEN:
+        raise HTTPException(
+            status_code=503,
+            detail="History deletion is not configured."
+        )
+
+    if not token or not secrets.compare_digest(
+        token, HISTORY_DELETE_TOKEN
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Invalid deletion key."
+        )
+
+
+@app.delete("/history/{analysis_id}")
+def delete_single_analysis(
+    analysis_id: int,
+    x_history_delete_token: str = Header(default="")
+):
+    verify_delete_token(x_history_delete_token)
+
+    db = SessionLocal()
+
+    try:
+        deleted = (
+            db.query(Analysis)
+            .filter(Analysis.id == analysis_id)
+            .delete(synchronize_session=False)
+        )
+
+        if deleted == 0:
+            raise HTTPException(
+                status_code=404,
+                detail="Analysis not found."
+            )
+
+        db.commit()
+
+        return {
+            "message": "Analysis deleted successfully."
+        }
+
+    except Exception:
+        db.rollback()
+        raise
+
+    finally:
+        db.close()
+
+
+@app.delete("/history")
+def delete_all_history(
+    x_history_delete_token: str = Header(default="")
+):
+    verify_delete_token(x_history_delete_token)
+
+    db = SessionLocal()
+
+    try:
+        deleted = db.query(Analysis).delete(
+            synchronize_session=False
+        )
+
+        db.commit()
+
+        return {
+            "message": "History cleared successfully.",
+            "deleted_records": deleted
+        }
+
+    except Exception:
+        db.rollback()
+        raise
+
+    finally:
+        db.close()
