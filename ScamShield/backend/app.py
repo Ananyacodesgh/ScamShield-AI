@@ -1,27 +1,40 @@
+
+import os
+import json
+
+from dotenv import load_dotenv
+from google import genai
+from google.genai import types
+
 from database import engine, Base, SessionLocal
 from models import Analysis
-
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-import httpx
-import json
+
+# Load environment variables
+load_dotenv()
+
+# Gemini configuration
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+MODEL_NAME = "gemini-3.5-flash-lite"
+
+client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
 app = FastAPI(title="ScamShield AI Engine")
-Base.metadata.create_all(bind=engine)
 
-# Allow our React frontend to communicate with Python
+# Allow local frontend and deployed Vercel frontend
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
+    allow_origins=[
+        "http://localhost:5173",
+        "https://scam-shield-ai-nxb6.vercel.app"
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-OLLAMA_URL = "http://localhost:11434/api/chat"
-MODEL_NAME = "qwen2.5:3b"
 
 
 class InternshipRequest(BaseModel):
@@ -34,6 +47,36 @@ def home():
         "message": "ScamShield AI Engine is running!",
         "model": MODEL_NAME
     }
+
+
+@app.get("/history")
+def get_history():
+    db = SessionLocal()
+
+    try:
+        analyses = (
+            db.query(Analysis)
+            .order_by(Analysis.created_at.desc())
+            .all()
+        )
+
+        return [
+            {
+                "id": item.id,
+                "listing": item.listing,
+                "risk_score": item.risk_score,
+                "risk_level": item.risk_level,
+                "summary": item.summary,
+                "findings": item.findings,
+                "recommendation": item.recommendation,
+                "verification_steps": item.verification_steps,
+                "created_at": item.created_at
+            }
+            for item in analyses
+        ]
+
+    finally:
+        db.close()
 
 
 @app.post("/analyze")
@@ -51,6 +94,12 @@ async def analyze_internship(request: InternshipRequest):
         raise HTTPException(
             status_code=400,
             detail="Internship description is too long. Maximum 12000 characters."
+        )
+
+    if client is None:
+        raise HTTPException(
+            status_code=500,
+            detail="Gemini API key is not configured."
         )
 
     prompt = f"""
@@ -112,40 +161,31 @@ Risk levels:
 Use an empty findings array if no warning signs are identified.
 """
 
-    payload = {
-        "model": MODEL_NAME,
-        "messages": [
-            {
-                "role": "user",
-                "content": prompt
-            }
-        ],
-        "format": "json",
-        "stream": False,
-        "options": {
-            "temperature": 0.2
-        }
-    }
-
     try:
-        async with httpx.AsyncClient(timeout=180.0) as client:
-            response = await client.post(
-                OLLAMA_URL,
-                json=payload
+        response = await client.aio.models.generate_content(
+            model=MODEL_NAME,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                temperature=0.2
             )
+        )
 
-            response.raise_for_status()
-            ai_response = response.json()
+        content = response.text
 
-        content = ai_response["message"]["content"]
+        if not content:
+            raise ValueError("Gemini returned an empty response.")
+
         result = json.loads(content)
+
+        if not isinstance(result, dict):
+            raise ValueError("Invalid AI response format.")
 
         score = int(result.get("risk_score", 0))
         score = max(0, min(100, score))
 
         result["risk_score"] = score
 
-        # Derive the displayed risk level from the score
         if score >= 60:
             result["risk_level"] = "High Risk"
         elif score >= 30:
@@ -153,21 +193,30 @@ Use an empty findings array if no warning signs are identified.
         else:
             result["risk_level"] = "Low Risk"
 
-        
-        # Save the analysis in PostgreSQL
-        db = SessionLocal()
+        # Ensure expected fields exist
+        result.setdefault("summary", "")
+        result.setdefault("findings", [])
+        result.setdefault("recommendation", "")
+        result.setdefault("verification_steps", [])
 
-        
+        if not isinstance(result["findings"], list):
+            raise ValueError("Invalid findings format.")
+
+        if not isinstance(result["verification_steps"], list):
+            raise ValueError("Invalid verification steps format.")
+
+        # Save analysis in PostgreSQL
+        db = SessionLocal()
 
         try:
             new_analysis = Analysis(
                 listing=listing,
                 risk_score=score,
                 risk_level=result["risk_level"],
-                summary=result.get("summary", ""),
-                findings=result.get("findings", []),
-                recommendation=result.get("recommendation", ""),
-                verification_steps=result.get("verification_steps", [])
+                summary=result["summary"],
+                findings=result["findings"],
+                recommendation=result["recommendation"],
+                verification_steps=result["verification_steps"]
             )
 
             db.add(new_analysis)
@@ -182,30 +231,19 @@ Use an empty findings array if no warning signs are identified.
 
         return result
 
+    except HTTPException:
+        raise
 
-    
-        return result
-
-    except httpx.ConnectError:
-        raise HTTPException(
-            status_code=503,
-            detail="Cannot connect to Ollama. Make sure Ollama is running."
-        )
-
-    except httpx.TimeoutException:
-        raise HTTPException(
-            status_code=504,
-            detail="AI analysis took too long. Please try again."
-        )
-
-    except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+    except json.JSONDecodeError:
         raise HTTPException(
             status_code=502,
-            detail="AI returned an invalid response. Please try again."
+            detail="Gemini returned invalid JSON. Please try again."
         )
 
-    except httpx.HTTPError:
+    except Exception as error:
+        print("Gemini API error:", str(error))
+
         raise HTTPException(
             status_code=502,
-            detail="There was a problem communicating with Ollama."
+            detail="AI analysis failed. Check the backend logs and try again."
         )
